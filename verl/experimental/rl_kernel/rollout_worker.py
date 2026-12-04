@@ -281,6 +281,7 @@ class RLKVerlDSV4Worker(Worker):
             tensor_parallel_size=tp,
             pipeline_stage=self._rlk_pp_rank,
             node_id=self._rlk_source_identity["node_id"],
+            hostname=self._rlk_source_identity["hostname"],
             pid=os.getpid(),
             worker_identity=self._rlk_process_key,
             **self._rlk_device_identity,

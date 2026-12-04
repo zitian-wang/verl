@@ -27,33 +27,47 @@ def tensor_sha(value):
 def verify(args):
     profile = read(args.profile)
     target = profile["actor"]
-    layout = (target["pp"], target["tp"], target["ep"], target["etp"], target["dp"])
-    if layout not in ((2, 1, 1, 1, 1), (2, 1, 4, 1, 4)):
-        raise ValueError("revised primary actor topology differs")
-    n, dp, ep = target["gpus"], target["dp"], target["ep"]
-    if n != 2 * dp:
-        raise ValueError("actor GPU count differs from PP2 x DP")
+    pp, tp_a, ep, etp, dp = (target[k] for k in ("pp", "tp", "ep", "etp", "dp"))
+    if pp not in (2, 4) or tp_a != 1 or etp != 1 or ep not in (1, 4, 8) or (ep > 1 and dp != ep):
+        raise ValueError("actor topology differs from PP2/PP4, TP1, ETP1, EP1/4/8 with DP == EP")
+    n = target["gpus"]
+    if n != pp * dp:
+        raise ValueError("actor GPU count differs from PP x DP")
     alloc = read(args.allocation)
-    expected_pci = [row["pci_bus_id"].lower() for row in alloc]
+    # Allocation rows are in global rank order, node-major. Rows carry the host when the
+    # job spans nodes; PCI bus ids repeat across identical nodes, so placement is (host, PCI).
+    def place(row):
+        return (row.get("node") or row.get("hostname"), row["pci_bus_id"].lower())
+
+    multi_node = any("node" in row for row in alloc)
+    expected_place = [place(row) if multi_node else (None, row["pci_bus_id"].lower()) for row in alloc]
     actors = [read(args.actor / f"actor-rank-{rank}.json") for rank in range(n)]
-    # Megatron default order: PP outermost, so the first n//2 ranks are stage 0.
-    expected_layers = [[0, 1, 2, 3] if rank < n // 2 else [4, 5, 6] for rank in range(n)]
+    # Megatron default order: PP outermost, so ranks [s*dp, (s+1)*dp) form stage s.
+    stage_layers = profile["actor_pp_layers"]
+    if len(stage_layers) != pp:
+        raise ValueError("profile stage layers do not match PP")
+    expected_layers = [stage_layers[rank // dp] for rank in range(n)]
     if [r["rank"] for r in actors] != list(range(n)) or [r["original_layers"] for r in actors] != expected_layers:
-        raise ValueError("actual seven-layer actor PP ownership differs")
+        raise ValueError("actual actor PP layer ownership differs from the profile")
     for rank, r in enumerate(actors):
         expected_ids = dict(dp_rank=rank % dp, dp_size=dp, ep_size=ep, ep_rank=rank % dp if ep > 1 else 0)
         for key, value in expected_ids.items():
             if key in r and r[key] != value:
                 raise ValueError(f"actual actor rank {rank} {key} differs")
-    if [r["pci_bus_id"].lower() for r in actors] != expected_pci[:n]:
-        raise ValueError("actual actor GPU PCI placement differs")
+    def actual(r):
+        return (r.get("hostname") if multi_node else None, r["pci_bus_id"].lower())
+
+    if [actual(r) for r in actors] != expected_place[:n]:
+        raise ValueError("actual actor GPU placement differs")
     rollout = read(args.rollout / "rollout-ranks.json")
     tp = profile["rollout"]["tp"]
     if len(rollout) != tp or {r["tensor_parallel_rank"] for r in rollout} != set(range(tp)):
         raise ValueError("actual rollout TP ranks are incomplete or duplicated")
     by_rank = sorted(rollout, key=lambda r: r["tensor_parallel_rank"])
-    if [r["pci_bus_id"].lower() for r in by_rank] != expected_pci[:tp]:
-        raise ValueError("actual rollout PCI placement differs")
+    # Node-local engine e uses allocation rows [e*tp, (e+1)*tp).
+    engine = args.engine_index
+    if [actual(r) for r in by_rank] != expected_place[engine * tp : (engine + 1) * tp]:
+        raise ValueError("actual rollout placement differs")
     payload = torch.load(args.policy, map_location="cpu", weights_only=True)
     model = read(args.model_lock)
     eligible = {k: v for k, v in model["tensors"].items() if v["dtype"] in ("BF16", "F32", "I64")}
@@ -78,7 +92,7 @@ def verify(args):
     partitions = {name: [] for name in payload["weights"]}
     for receipt in readbacks:
         rank = receipt["tensor_parallel_rank"]
-        if receipt["weight_version"] != payload["weight_version"] or receipt["original_layer_ids"] != list(range(7)):
+        if receipt["weight_version"] != payload["weight_version"] or receipt["original_layer_ids"] != profile["original_layers"]:
             raise ValueError("stale weight version or incomplete rollout layers")
         expected_name = f"pp0-tp{rank}.pt"
         if Path(receipt["raw_readback_file"]).name != expected_name:
@@ -149,6 +163,7 @@ def verify(args):
         rank_and_weight_readback="PASS",
         actual_actor_ranks=n,
         actual_rollout_ranks=tp,
+        rollout_engine_index=args.engine_index,
         negative_control=negative,
         policy_state_digest=state_digest(payload["weights"]),
     )
@@ -159,6 +174,7 @@ def main():
     for name in ["profile", "allocation", "actor", "rollout", "policy", "model-lock", "suite", "output"]:
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--snapshot-sha256", required=True)
+    ap.add_argument("--engine-index", type=int, default=0, help="rollout instance whose evidence --rollout holds")
     args = ap.parse_args()
     try:
         result = verify(args)

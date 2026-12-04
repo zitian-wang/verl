@@ -14,6 +14,7 @@ import json
 import math
 import os
 import struct
+import socket
 import time
 import traceback
 from collections import defaultdict
@@ -267,6 +268,7 @@ def build_actor(args, *, training=False):
         ep_rank=mpu.get_expert_model_parallel_rank(),
         ep_size=mpu.get_expert_model_parallel_world_size(),
         pid=os.getpid(),
+        hostname=socket.gethostname(),
         topology=target,
         original_layers=list(worker.engine._rlk_models[0]._rlk_checkpoint_stage.layer_ids),
         **hip_device_identity(),
