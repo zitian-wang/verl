@@ -200,17 +200,15 @@ def build_actor(args, *, training=False):
     from verl.workers.engine_workers import TrainingWorker
 
     profile = json.loads(args.profile.read_text())
-    if profile["id"] not in ("N1", "N2", "N3", "N4", "N5"):
-        raise ValueError("only the revised primary N1-N5 actor profiles may execute here")
     target = profile["actor"]
     if target["tp"] != 1 or target["etp"] != 1 or target["cp"] != 1:
         raise ValueError("native DSV4 actor TP1/ETP1/CP1 restrictions are retained")
-    if target["pp"] != 2 or target["gpus"] != target["pp"] * target["dp"]:
-        raise ValueError("native DSV4 actor requires PP2 with world = PP x dense DP")
-    if target["ep"] not in (1, 4):
-        raise ValueError("native DSV4 actor supports EP1 or EP4 only")
-    if target["ep"] == 4 and (target["dp"] != 4 or target["expert_dp"] != 1):
-        raise ValueError("EP4 requires dense DP4 and expert DP1 (EP group = the DP ranks of a PP stage)")
+    if target["pp"] not in (2, 4) or target["gpus"] != target["pp"] * target["dp"]:
+        raise ValueError("native DSV4 actor requires PP2 or PP4 with world = PP x dense DP")
+    if target["ep"] not in (1, 4, 8):
+        raise ValueError("native DSV4 actor supports EP1, EP4 or EP8")
+    if target["ep"] > 1 and (target["dp"] != target["ep"] or target["expert_dp"] != 1):
+        raise ValueError("EP>1 requires dense DP == EP and expert DP1 (EP group = the DP ranks of a PP stage)")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
     if dist.get_world_size() != target["gpus"]:
@@ -232,7 +230,7 @@ def build_actor(args, *, training=False):
             rlk_canonical_scope="microbatch",
             tensor_model_parallel_size=1,
             expert_tensor_parallel_size=1,
-            pipeline_model_parallel_size=2,
+            pipeline_model_parallel_size=target["pp"],
             expert_model_parallel_size=target["ep"],
             context_parallel_size=1,
             sequence_parallel=False,
