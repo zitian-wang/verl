@@ -35,8 +35,9 @@ def verify(root):
         checkpoint = root / f"checkpoint-v{version}"
         manifest = read(checkpoint / "manifest.json")
         world = manifest["world_size"]
-        if world not in (2, 8) or (expected_world is not None and world != expected_world):
-            raise ValueError("actor world size must be 2 (PP2) or 8 (PP2 x DP4) and constant across updates")
+        # PP2 x dense DP: 2 (N1-N4), 8 (N5, DP4), 16 (M4H, DP8). The stage logic below is two-stage.
+        if world not in (2, 8, 16) or (expected_world is not None and world != expected_world):
+            raise ValueError("actor world size must be 2, 8 or 16 (PP2 x DP1/4/8) and constant across updates")
         expected_world = world
         if manifest["weight_version"] != version or {r["rank"] for r in manifest["ranks"]} != set(range(world)):
             raise ValueError("complete actual PP2 checkpoint/version coverage is required")
