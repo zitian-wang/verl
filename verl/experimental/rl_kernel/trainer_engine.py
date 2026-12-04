@@ -89,10 +89,17 @@ class RLKVerlMcoreEngineConfig(RLKNativeMcoreEngineConfig):
     rlk_evidence_dir: str = ""
     rlk_require_update_forward_parity: bool = False
     rlk_sparse_workspace_bytes: int = 1 << 30
+    # Training schedule with at most one microbatch of activations per PP stage (forward(i) then
+    # backward(i) on every stage) instead of Megatron 1F1B, whose stage s keeps PP - s microbatches.
+    rlk_pipeline_one_microbatch_in_flight: bool = False
 
     def __post_init__(self):
         if self.strategy != "rlk_verl_megatron":
             raise ValueError("expected the explicit rlk_verl_megatron registration")
+        if self.rlk_pipeline_one_microbatch_in_flight and (
+            self.pipeline_model_parallel_size < 2 or self.virtual_pipeline_model_parallel_size not in (None, 1)
+        ):
+            raise ValueError("one microbatch in flight replaces only the non-interleaved PP>1 schedule")
         object.__setattr__(self, "strategy", "rlk_megatron")
         try:
             super().__post_init__()
@@ -179,6 +186,13 @@ class RLKVerlMegatronEngine(RLKNativeMegatronEngine):
         # Only the selected-score provider changes, analogous to the Vime ABI.
         result["log_probs"] = result["raw_log_probs"]
         return result
+
+    def _forward_backward_func(self, forward_only):
+        if forward_only or not self.engine_config.rlk_pipeline_one_microbatch_in_flight:
+            return super()._forward_backward_func(forward_only)
+        from .pipeline_schedule import forward_backward_one_microbatch_in_flight
+
+        return forward_backward_one_microbatch_in_flight
 
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
         if forward_only:

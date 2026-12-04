@@ -210,6 +210,10 @@ def build_actor(args, *, training=False):
         raise ValueError("native DSV4 actor supports EP1, EP4 or EP8")
     if target["ep"] > 1 and (target["dp"] != target["ep"] or target["expert_dp"] != 1):
         raise ValueError("EP>1 requires dense DP == EP and expert DP1 (EP group = the DP ranks of a PP stage)")
+    # Top-level profile field: profile["actor"] is part of the checkpoint provenance.
+    one_in_flight = profile.get("actor_one_microbatch_in_flight", False)
+    if type(one_in_flight) is not bool:
+        raise ValueError("actor_one_microbatch_in_flight must be a boolean")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
     if dist.get_world_size() != target["gpus"]:
@@ -229,6 +233,9 @@ def build_actor(args, *, training=False):
             # fixed microbatch order: a step-wide reduction keeps every saved row of a
             # 128 x 8k-token batch on the device (hundreds of GiB).
             rlk_canonical_scope="microbatch",
+            # Training only: forward(i) then backward(i) on every PP stage, so stage 0 keeps one
+            # microbatch of activations instead of 1F1B's two.
+            rlk_pipeline_one_microbatch_in_flight=one_in_flight,
             tensor_model_parallel_size=1,
             expert_tensor_parallel_size=1,
             pipeline_model_parallel_size=target["pp"],

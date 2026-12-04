@@ -840,6 +840,10 @@ class MegatronEngine(BaseEngine):
             return input_ids.offsets()[-1]
         return torch.tensor(input_ids.numel(), device=input_ids.device)
 
+    def _forward_backward_func(self, forward_only: bool) -> Callable:
+        """Megatron's pipeline schedule for the current parallel layout; subclasses may substitute one."""
+        return get_forward_backward_func()
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         self._distillation_use_topk_active = tu.get_non_tensor_data(data, key="distillation_use_topk", default=False)
         tu.assign_non_tensor(data, sp_size=self.engine_config.context_parallel_size)
@@ -943,7 +947,7 @@ class MegatronEngine(BaseEngine):
             if global_max_seqlen is not None:
                 tu.assign_non_tensor(micro_batch, forced_max_seqlen=global_max_seqlen)
 
-        forward_backward_func = get_forward_backward_func()
+        forward_backward_func = self._forward_backward_func(forward_only)
 
         postprocess_micro_batch_func = partial(
             self.postprocess_micro_batch_func,
