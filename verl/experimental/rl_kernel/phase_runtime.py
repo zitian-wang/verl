@@ -558,8 +558,15 @@ async def rollout_phase(args):
     cases, suite_hash = suite(args.suite)
     request = json.loads(args.batch.read_text()) if args.action == "rollout-generate" and args.batch else None
     target = json.loads(args.profile.read_text())["rollout"]
-    if target["pp"] != 1 or target["ep"] != 1 or target["instances"] != 1:
-        raise ValueError("revised rollout requires one native PP1/EP1 instance")
+    if target["pp"] != 1 or target["ep"] != 1 or target["instances"] < 1:
+        raise ValueError("revised rollout requires native PP1/EP1 instances")
+    # Each instance is its own engine process on its own GPUs. Generation splits the
+    # prompts by prompt index modulo the instance count (all samples of a prompt stay on
+    # one engine); fixed-suite scoring runs the complete suite on every engine.
+    engines, engine = target["instances"], args.engine_index
+    if not 0 <= engine < engines:
+        raise ValueError(f"engine index {engine} outside {engines} rollout instances")
+    topology = dict(target, engine_index=engine)
     if not args.policy:
         raise ValueError("rollout must receive and read back the actual actor policy")
     os.environ["RLK_PHASE_BOOTSTRAP_POLICY"] = str(args.policy)
@@ -638,6 +645,8 @@ async def rollout_phase(args):
             expanded = [(p, i) for p in request["prompts"] for i in range(count)]
             if any(not p["prompt_ids"] or len(p["prompt_ids"]) > 1024 for p, _ in expanded):
                 raise ValueError("original prompt exceeds the requested 1024-token cap")
+            # Global sample index j is kept, so ids match the single-engine layout.
+            local = [j for j in range(len(expanded)) if (j // count) % engines == engine]
             began = time.monotonic()
             outputs = await asyncio.gather(
                 *[
@@ -646,12 +655,13 @@ async def rollout_phase(args):
                         request_id=f"phase-{args.version}-{j}-{uuid4().hex}",
                         sampling_params=dict(temperature=1.0, top_p=1.0, top_k=-1, max_tokens=cap, logprobs=True),
                     )
-                    for j, (p, _) in enumerate(expanded)
+                    for j, (p, _) in ((j, expanded[j]) for j in local)
                 ]
             )
             elapsed = time.monotonic() - began
             generated = []
-            for j, ((prompt, replicate), output) in enumerate(zip(expanded, outputs, strict=True)):
+            for j, output in zip(local, outputs, strict=True):
+                prompt, replicate = expanded[j]
                 response = list(output.token_ids)
                 if not response or len(response) > cap:
                     raise RuntimeError("empty or over-limit response; do not skip failed samples")
@@ -712,7 +722,7 @@ async def rollout_phase(args):
                     weight_version=args.version,
                     role="rollout",
                     pid=os.getpid(),
-                    topology=target,
+                    topology=topology,
                 ),
                 generated_hash,
                 args.snapshot_sha256,
@@ -721,6 +731,9 @@ async def rollout_phase(args):
                 args.output / "generated-batch.json",
                 dict(
                     weight_version=args.version,
+                    engine_index=engine,
+                    engines=engines,
+                    sample_indices=local,
                     generation_source="verl.vLLMHttpServer.generate",
                     samples=generated,
                     request=request,
@@ -743,7 +756,7 @@ async def rollout_phase(args):
                     weight_version=args.version,
                     role="rollout",
                     pid=os.getpid(),
-                    topology=target,
+                    topology=topology,
                 ),
                 suite_hash,
                 args.snapshot_sha256,
@@ -776,6 +789,7 @@ def main():
     ap.add_argument("--next-checkpoint", type=Path)
     ap.add_argument("--batch", type=Path)
     ap.add_argument("--provenance", type=Path)
+    ap.add_argument("--engine-index", type=int, default=0, help="rollout instance served by this process")
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
