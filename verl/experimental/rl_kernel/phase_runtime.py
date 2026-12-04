@@ -242,6 +242,10 @@ def build_actor(args, *, training=False):
             use_dynamic_bsz=False,
             micro_batch_size_per_gpu=1,
             infer_micro_batch_size_per_gpu=1,
+            # Each microbatch keeps its own length. Padding every microbatch to the longest sequence
+            # in the rank's shard (verl default) makes most tokens padding and runs stage 0
+            # out of memory; pad tokens were also routed to the hash-layer experts.
+            pad_bshd_to_minibatch_max=False,
             override_transformer_config=dict(
                 gradient_accumulation_fusion=False,
                 recompute_granularity=None,
@@ -459,9 +463,15 @@ def actor_update(args):
         loss_agg_mode="token-mean",
     )
     worker.set_loss_fn(functools.partial(ppo_loss, config=loss_config))
+    torch.cuda.reset_peak_memory_stats()
     began = time.monotonic()
     result = worker.train_batch(data)
     native_train_seconds = time.monotonic() - began
+    peak_memory = dict(
+        max_memory_allocated_bytes=torch.cuda.max_memory_allocated(),
+        max_memory_reserved_bytes=torch.cuda.max_memory_reserved(),
+        device_total_bytes=torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory,
+    )
     if worker.engine.rlk_weight_version != args.version + 1:
         raise RuntimeError("native optimizer did not advance exactly one weight version")
     # Single writer (DP replica 0's output owner); other DP ranks would race on the same path.
@@ -475,6 +485,7 @@ def actor_update(args):
             identity,
             weight_version=worker.engine.rlk_weight_version,
             actor_train_seconds=native_train_seconds,
+            actor_train_peak_memory=peak_memory,
             checkpoint_and_export_seconds=time.monotonic() - began - native_train_seconds,
             actor_train_and_checkpoint_seconds=time.monotonic() - began,
             checkpoint=checkpoint,
