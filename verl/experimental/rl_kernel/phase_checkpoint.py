@@ -2,7 +2,11 @@
 """Complete rank-local phase recovery for the same actor topology.
 
 The original frozen quantized buffers, optimizer masters/moments, scheduler,
-weight version and RNG are retained. This is process recovery, not an HF export
+weight version and RNG are retained. Saved with the original checkpoint lock
+(OMIT_FROZEN), the frozen quantized buffers are left out: the restoring process
+loads them from the original checkpoint, every original tensor it reads must
+match the lock's sha256, and their bytes must match the saving process's digest.
+This is process recovery, not an HF export
 or cross-topology optimizer conversion. Success still requires real GPU tests.
 """
 
@@ -80,36 +84,122 @@ def section_digests(payload):
     )
 
 
-def capture(engine, provenance, *, capture_cuda=True):
-    if engine.optimizer is None or engine.lr_scheduler is None:
-        raise ValueError("phase recovery requires initialized optimizer and scheduler")
-    return cpu_copy(
-        dict(
-            schema_version=1,
-            provenance=provenance,
-            weight_version=engine.rlk_weight_version,
-            models=[m.state_dict() for m in engine._rlk_models],
-            optimizer=engine.optimizer.state_dict(),
-            scheduler=engine.lr_scheduler.state_dict(),
-            optimizer_evidence=getattr(engine, "_rlk_previous_optimizer", None),
-            rng=dict(
-                python=random.getstate(),
-                numpy=np.random.get_state(),
-                torch=torch.get_rng_state(),
-                cuda=torch.cuda.get_rng_state() if capture_cuda else None,
-            ),
-        )
+# Checkpoint format that leaves the frozen original quantized buffers out (schema_version 2).
+# Without it (schema_version 1) every state-dict entry is saved.
+OMIT_FROZEN = "omit_frozen_original"
+
+
+def file_sha256(path):
+    with Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def verify_sources(source_sha256, lock):
+    """Every original tensor a process read has the sha256 the checkpoint lock records for it."""
+    if not source_sha256:
+        raise ValueError("no original tensor sha256 was recorded while loading the actor")
+    tensors = lock["tensors"]
+    differing = sorted(k for k, sha in source_sha256.items() if k not in tensors or tensors[k]["sha256"] != sha)
+    if differing:
+        raise ValueError(f"original tensors differ from the checkpoint lock: {differing[:5]}")
+
+
+def frozen_names(model):
+    from rl_engine.integrations.engines.train.megatron.checkpoint_state import frozen_original_state_names
+
+    return frozen_original_state_names(model)
+
+
+def frozen_summary(frozen):
+    """What a manifest record and a restore receipt state about one model chunk's frozen tensors."""
+    return dict(
+        tensors=len(frozen["names"]),
+        bytes=frozen["bytes"],
+        state_digest=frozen["state_digest"],
+        names_digest=state_digest(frozen["names"]),
+        source_tensors=len(frozen["source_sha256"]),
+        source_sha256_digest=state_digest(frozen["source_sha256"]),
     )
 
 
-def restore(engine, payload, expected_provenance, *, restore_cuda=True):
-    if payload["schema_version"] != 1 or payload["provenance"] != expected_provenance:
+def _frozen_state(model, names):
+    state = model.state_dict()
+    omitted = {name: state.pop(name) for name in names}
+    return state, dict(
+        names=names,
+        bytes=sum(t.numel() * t.element_size() for t in omitted.values()),
+        state_digest=state_digest(omitted),
+        source_sha256=dict(sorted(model._rlk_source_sha256.items())),
+    )
+
+
+def capture(engine, provenance, *, capture_cuda=True, omit_frozen=False):
+    """Complete recovery state. ``omit_frozen``: leave the frozen original buffers out and keep,
+    per model chunk, their names, their digest and the sha256 of every original tensor read."""
+    if engine.optimizer is None or engine.lr_scheduler is None:
+        raise ValueError("phase recovery requires initialized optimizer and scheduler")
+    if omit_frozen:
+        models, frozen = zip(*(_frozen_state(m, frozen_names(m)) for m in engine._rlk_models), strict=True)
+        models, frozen = list(models), list(frozen)
+    else:
+        models = [m.state_dict() for m in engine._rlk_models]
+    payload = dict(
+        schema_version=1,
+        provenance=provenance,
+        weight_version=engine.rlk_weight_version,
+        models=models,
+        optimizer=engine.optimizer.state_dict(),
+        scheduler=engine.lr_scheduler.state_dict(),
+        optimizer_evidence=getattr(engine, "_rlk_previous_optimizer", None),
+        rng=dict(
+            python=random.getstate(),
+            numpy=np.random.get_state(),
+            torch=torch.get_rng_state(),
+            cuda=torch.cuda.get_rng_state() if capture_cuda else None,
+        ),
+    )
+    if omit_frozen:
+        payload.update(schema_version=2, checkpoint_format=OMIT_FROZEN, frozen=frozen)
+    return cpu_copy(payload)
+
+
+def _restore_omit_frozen(model, state, frozen, lock):
+    """Load the saved state; the frozen buffers stay as this process loaded them from the original
+    checkpoint, and must equal the saving process's bytes and the lock's tensors."""
+    names = frozen_names(model)
+    if names != frozen["names"]:
+        raise ValueError("frozen original tensor names differ from the saved process")
+    sources = getattr(model, "_rlk_source_sha256", None)
+    verify_sources(sources, lock)
+    if sources != frozen["source_sha256"]:
+        raise ValueError("this process read other original tensors or bytes than the saving process")
+    result = model.load_state_dict(state, strict=False, assign=False)
+    if sorted(result.missing_keys) != names or result.unexpected_keys:
+        raise ValueError("saved state does not cover exactly the non-frozen actor state")
+    restored, rebuilt = _frozen_state(model, names)
+    if state_digest(restored) != state_digest(state):
+        raise RuntimeError("actor model/buffer bytes changed during restore")
+    if rebuilt["state_digest"] != frozen["state_digest"]:
+        raise RuntimeError("frozen original tensors loaded from the locked checkpoint differ from the saved process")
+    return frozen_summary(rebuilt)
+
+
+def restore(engine, payload, expected_provenance, *, restore_cuda=True, model_lock=None):
+    """``model_lock``: the parsed checkpoint lock; required for, and only for, an OMIT_FROZEN payload."""
+    schema = 1 if model_lock is None else 2
+    if payload["schema_version"] != schema or payload["provenance"] != expected_provenance:
         raise ValueError("phase checkpoint source/model/topology provenance differs")
+    if model_lock is not None and payload["checkpoint_format"] != OMIT_FROZEN:
+        raise ValueError("phase checkpoint format differs")
     if engine.rlk_weight_version != payload["weight_version"]:
         raise ValueError("initialize the new actor at the saved weight version before binding operators")
     if len(engine._rlk_models) != len(payload["models"]):
         raise ValueError("model chunk count changed across phases")
-    for model, state in zip(engine._rlk_models, payload["models"], strict=True):
+    frozen = []
+    for index, (model, state) in enumerate(zip(engine._rlk_models, payload["models"], strict=True)):
+        if model_lock is not None:
+            frozen.append(_restore_omit_frozen(model, state, payload["frozen"][index], model_lock))
+            continue
         model.load_state_dict(state, strict=True, assign=False)
         if state_digest(model.state_dict()) != state_digest(state):
             raise RuntimeError("actor model/buffer bytes changed during restore")
@@ -135,7 +225,7 @@ def restore(engine, payload, expected_provenance, *, restore_cuda=True):
         if payload["rng"]["cuda"] is None:
             raise ValueError("GPU phase recovery requires actual saved GPU RNG state")
         torch.cuda.set_rng_state(payload["rng"]["cuda"])
-    return dict(
+    receipt = dict(
         weight_version=engine.rlk_weight_version,
         lifecycle="process rebuilt; original optimizer values verified, identity rebound explicitly",
         previous_process=(previous_evidence or {}).get("pid"),
@@ -144,6 +234,9 @@ def restore(engine, payload, expected_provenance, *, restore_cuda=True):
         scheduler_state_digest=state_digest(payload["scheduler"]),
         model_state_digest=state_digest(payload["models"]),
     )
+    if model_lock is not None:
+        receipt.update(checkpoint_format=OMIT_FROZEN, frozen=frozen)
+    return receipt
 
 
 def _listify(value):
@@ -170,7 +263,9 @@ def rank_coordinates(engine):
     return coords
 
 
-def save_rank(engine, directory, provenance):
+def save_rank(engine, directory, provenance, *, model_lock=None):
+    """``model_lock``: path of the original checkpoint lock. Given, the frozen original buffers are
+    left out (OMIT_FROZEN) and every original tensor this process read must match the lock."""
     import torch.distributed as dist
 
     root = Path(directory)
@@ -179,7 +274,12 @@ def save_rank(engine, directory, provenance):
     path = root / f"rank-{rank}.pt"
     if path.exists() or (root / "manifest.json").exists():
         raise FileExistsError("never overwrite an earlier phase checkpoint")
-    payload = capture(engine, provenance)
+    omit = model_lock is not None
+    if omit:
+        lock = json.loads(Path(model_lock).read_text())
+        for model in engine._rlk_models:
+            verify_sources(getattr(model, "_rlk_source_sha256", None), lock)
+    payload = capture(engine, provenance, omit_frozen=omit)
     tmp = root / f".rank-{rank}-{uuid4().hex}.pending"
     torch.save(payload, tmp)
     os.replace(tmp, path)
@@ -195,6 +295,8 @@ def save_rank(engine, directory, provenance):
         weight_version=engine.rlk_weight_version,
         **rank_coordinates(engine),
     )
+    if omit:
+        record.update(frozen=[frozen_summary(f) for f in payload["frozen"]])
     records = [None] * world
     dist.all_gather_object(records, record)
     if rank == 0:
@@ -207,6 +309,8 @@ def save_rank(engine, directory, provenance):
             weight_version=engine.rlk_weight_version,
             ranks=records,
         )
+        if omit:
+            manifest.update(schema_version=2, checkpoint_format=OMIT_FROZEN, model_lock_sha256=file_sha256(model_lock))
         pending = root / "manifest.pending"
         pending.write_text(json.dumps(manifest, indent=2) + "\n")
         os.replace(pending, root / "manifest.json")
@@ -214,7 +318,8 @@ def save_rank(engine, directory, provenance):
     return record
 
 
-def load_rank(engine, directory, expected_provenance):
+def load_rank(engine, directory, expected_provenance, *, model_lock=None):
+    """``model_lock``: required for, and only for, a checkpoint saved with it (OMIT_FROZEN)."""
     import torch.distributed as dist
 
     root = Path(directory)
@@ -222,6 +327,13 @@ def load_rank(engine, directory, expected_provenance):
     world, rank = dist.get_world_size(), dist.get_rank()
     if manifest["world_size"] != world or manifest["provenance"] != expected_provenance:
         raise ValueError("phase recovery topology or provenance changed")
+    lock = None
+    if manifest.get("checkpoint_format") != (None if model_lock is None else OMIT_FROZEN):
+        raise ValueError("phase checkpoint format differs from this actor's model-lock option")
+    if model_lock is not None:
+        if file_sha256(model_lock) != manifest["model_lock_sha256"]:
+            raise ValueError("checkpoint lock differs from the one the checkpoint was saved against")
+        lock = json.loads(Path(model_lock).read_text())
     records = manifest["ranks"]
     if len(records) != world or {r["rank"] for r in records} != set(range(world)):
         raise ValueError("phase checkpoint missing or duplicate ranks")
@@ -241,6 +353,10 @@ def load_rank(engine, directory, expected_provenance):
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if state_digest(payload) != rec["state_digest"] or payload["weight_version"] != manifest["weight_version"]:
         raise ValueError("rank payload version/state differs from committed manifest")
-    result = restore(engine, payload, expected_provenance)
+    result = restore(engine, payload, expected_provenance, model_lock=lock)
+    if lock is not None:
+        if result["frozen"] != rec["frozen"]:
+            raise RuntimeError("restored frozen original tensors differ from the committed manifest")
+        result.update(model_lock_sha256=manifest["model_lock_sha256"])
     dist.barrier()
     return result

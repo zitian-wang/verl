@@ -190,6 +190,17 @@ def score_single_rounds(worker, cases):
     return gather_in_order(rows if owner else [], len(cases), dp_rank, dp_size, owner)
 
 
+def checkpoint_model_lock(args):
+    """The original checkpoint lock if the profile leaves frozen original tensors out of phase
+    checkpoints (top-level actor_checkpoint_omit_frozen), else None."""
+    omit = json.loads(args.profile.read_text()).get("actor_checkpoint_omit_frozen", False)
+    if type(omit) is not bool:
+        raise ValueError("actor_checkpoint_omit_frozen must be a boolean")
+    if omit and getattr(args, "model_lock", None) is None:
+        raise ValueError("actor_checkpoint_omit_frozen requires --model-lock")
+    return args.model_lock if omit else None
+
+
 def build_actor(args, *, training=False):
     import torch.distributed as dist
     from rl_engine.integrations.common.device_identity import hip_device_identity
@@ -214,6 +225,8 @@ def build_actor(args, *, training=False):
     one_in_flight = profile.get("actor_one_microbatch_in_flight", False)
     if type(one_in_flight) is not bool:
         raise ValueError("actor_one_microbatch_in_flight must be a boolean")
+    # Training and audit phases save or restore phase checkpoints; actor-score does neither.
+    record_sources = training and checkpoint_model_lock(args) is not None
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
     if dist.get_world_size() != target["gpus"]:
@@ -236,6 +249,9 @@ def build_actor(args, *, training=False):
             # Training only: forward(i) then backward(i) on every PP stage, so stage 0 keeps one
             # microbatch of activations instead of 1F1B's two.
             rlk_pipeline_one_microbatch_in_flight=one_in_flight,
+            # sha256 of every original tensor read, checked against the lock when phase checkpoints
+            # leave the frozen original tensors out. Passed only then: older RL-Kernel lacks the field.
+            **(dict(rlk_record_source_sha256=True) if record_sources else {}),
             tensor_model_parallel_size=1,
             expert_tensor_parallel_size=1,
             pipeline_model_parallel_size=target["pp"],
@@ -380,7 +396,7 @@ def actor_update(args):
     if args.version:
         if not args.resume:
             raise ValueError("cannot reset optimizer history when rebuilding a later actor phase")
-        receipt = load_rank(worker.engine, args.resume, provenance)
+        receipt = load_rank(worker.engine, args.resume, provenance, model_lock=checkpoint_model_lock(args))
         write(args.output / f"restore-rank-{dist.get_rank()}.json", receipt)
     elif args.resume:
         raise ValueError("initial actor must not load an unrelated update history")
@@ -484,7 +500,7 @@ def actor_update(args):
     # Single writer (DP replica 0's output owner); other DP ranks would race on the same path.
     if result is not None and is_score_writer(worker):
         torch.save(result, args.output / "native-train-output.pt")
-    checkpoint = save_rank(worker.engine, args.next_checkpoint, provenance)
+    checkpoint = save_rank(worker.engine, args.next_checkpoint, provenance, model_lock=checkpoint_model_lock(args))
     manifest = export_policy(worker, args.output / f"policy-v{args.version + 1}.pt")
     write(
         args.output / f"updated-rank-{dist.get_rank()}.json",
@@ -517,7 +533,7 @@ def actor_audit(args):
         actor=json.loads(args.profile.read_text())["actor"],
     )
     worker, identity = build_actor(args, training=True)
-    receipt = load_rank(worker.engine, args.resume, provenance)
+    receipt = load_rank(worker.engine, args.resume, provenance, model_lock=checkpoint_model_lock(args))
     write(args.output / f"restore-rank-{dist.get_rank()}.json", receipt)
     before = state_digest(worker.engine.optimizer.state_dict())
     cases, suite_hash = suite(args.suite)
@@ -809,6 +825,11 @@ def main():
     ap.add_argument("--next-checkpoint", type=Path)
     ap.add_argument("--batch", type=Path)
     ap.add_argument("--provenance", type=Path)
+    ap.add_argument(
+        "--model-lock",
+        type=Path,
+        help="original checkpoint lock; actor-update/actor-audit with actor_checkpoint_omit_frozen only",
+    )
     ap.add_argument("--engine-index", type=int, default=0, help="rollout instance served by this process")
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args()
