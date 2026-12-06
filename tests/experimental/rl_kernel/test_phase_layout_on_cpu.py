@@ -84,3 +84,40 @@ def test_rank_coordinates_recorded_and_compared(monkeypatch):
     assert json.loads(json.dumps(coords)) == coords
     # No placement and no megatron-recorded key: still well formed.
     assert "expert_placement" not in pc.rank_coordinates(NS(_rlk_models=[NS()]))
+
+
+def _verify_pp2_dp8(tmp_path, ep, ident):
+    """Two nodes, PP2 x dense DP8, node k = stage k; ``ident(rank)`` gives the EP/expert-DP fields."""
+    acceptance = pytest.importorskip("verl.experimental.rl_kernel.phase_acceptance")
+    actor = tmp_path / "actor"
+    actor.mkdir(parents=True)
+    for r in range(16):
+        row = dict(rank=r, original_layers=[0] if r < 8 else [1], hostname="ab"[r // 8], pci_bus_id=PCI[r % 8])
+        (actor / f"actor-rank-{r}.json").write_text(json.dumps(dict(row, dp_rank=r % 8, dp_size=8, **ident(r))))
+    profile = tmp_path / "profile.json"
+    target = dict(pp=2, tp=1, ep=ep, etp=1, dp=8, expert_dp=8 // ep, gpus=16)
+    profile.write_text(json.dumps(dict(id="X", actor=target, actor_pp_layers=[[0], [1]], rollout=dict(tp=8))))
+    alloc = tmp_path / "alloc.json"
+    alloc.write_text(json.dumps([dict(node="ab"[i // 8], pci_bus_id=PCI[i % 8]) for i in range(16)]))
+    args = NS(profile=profile, allocation=alloc, actor=actor, rollout=tmp_path / "missing", policy=None)
+    return acceptance.verify(args)
+
+
+def _megatron_ids(ep):
+    # Megatron default order tp-cp-ep-dp-pp: EP is the inner axis of dense DP within a stage.
+    return lambda r: dict(ep_size=ep, ep_rank=r % 8 % ep, expert_dp_rank=r % 8 // ep, expert_dp_size=8 // ep)
+
+
+@pytest.mark.parametrize("ep", [4, 8])
+def test_pp2_dp8_ep4_and_ep8_layouts_pass_up_to_rollout_files(tmp_path, ep):
+    with pytest.raises(FileNotFoundError):
+        _verify_pp2_dp8(tmp_path, ep, _megatron_ids(ep))
+
+
+def test_ep4_expert_dp2_rank_identities_are_checked(tmp_path):
+    # The EP8 mapping (EP rank = dense DP rank) is wrong for EP4: dense DP ranks 4-7 have EP ranks 0-3.
+    with pytest.raises(ValueError, match="ep_rank"):
+        _verify_pp2_dp8(tmp_path / "a", 4, lambda r: dict(ep_size=4, ep_rank=r % 8))
+    wrong = _megatron_ids(4)
+    with pytest.raises(ValueError, match="expert_dp_rank"):
+        _verify_pp2_dp8(tmp_path / "b", 4, lambda r: dict(wrong(r), expert_dp_rank=0))

@@ -28,8 +28,8 @@ def verify(args):
     profile = read(args.profile)
     target = profile["actor"]
     pp, tp_a, ep, etp, dp = (target[k] for k in ("pp", "tp", "ep", "etp", "dp"))
-    if pp not in (2, 4) or tp_a != 1 or etp != 1 or ep not in (1, 4, 8) or (ep > 1 and dp != ep):
-        raise ValueError("actor topology differs from PP2/PP4, TP1, ETP1, EP1/4/8 with DP == EP")
+    if pp not in (2, 4) or tp_a != 1 or etp != 1 or ep not in (1, 4, 8) or (ep > 1 and dp % ep):
+        raise ValueError("actor topology differs from PP2/PP4, TP1, ETP1, EP1/4/8 with DP a multiple of EP")
     n = target["gpus"]
     if n != pp * dp:
         raise ValueError("actor GPU count differs from PP x DP")
@@ -49,8 +49,18 @@ def verify(args):
     expected_layers = [stage_layers[rank // dp] for rank in range(n)]
     if [r["rank"] for r in actors] != list(range(n)) or [r["original_layers"] for r in actors] != expected_layers:
         raise ValueError("actual actor PP layer ownership differs from the profile")
+    # Megatron default order tp-cp-ep-dp-pp: within a stage, EP is the inner axis of dense DP, so
+    # dense DP rank d has EP rank d % EP and expert DP rank d // EP (EP4 x DP8: groups 0-3 and 4-7).
     for rank, r in enumerate(actors):
-        expected_ids = dict(dp_rank=rank % dp, dp_size=dp, ep_size=ep, ep_rank=rank % dp if ep > 1 else 0)
+        d = rank % dp
+        expected_ids = dict(
+            dp_rank=d,
+            dp_size=dp,
+            ep_size=ep,
+            ep_rank=d % ep,
+            expert_dp_rank=d // ep,
+            expert_dp_size=dp // ep,
+        )
         for key, value in expected_ids.items():
             if key in r and r[key] != value:
                 raise ValueError(f"actual actor rank {rank} {key} differs")

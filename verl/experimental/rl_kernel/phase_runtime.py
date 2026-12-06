@@ -219,8 +219,10 @@ def build_actor(args, *, training=False):
         raise ValueError("native DSV4 actor requires PP2 or PP4 with world = PP x dense DP")
     if target["ep"] not in (1, 4, 8):
         raise ValueError("native DSV4 actor supports EP1, EP4 or EP8")
-    if target["ep"] > 1 and (target["dp"] != target["ep"] or target["expert_dp"] != 1):
-        raise ValueError("EP>1 requires dense DP == EP and expert DP1 (EP group = the DP ranks of a PP stage)")
+    # Megatron builds the expert grid from world / (ETP x EP x PP), so expert DP = dense DP / EP:
+    # EP8 with DP8 has one expert replica per stage, EP4 with DP8 (recipes M4-3) two.
+    if target["ep"] > 1 and (target["dp"] % target["ep"] or target["expert_dp"] != target["dp"] // target["ep"]):
+        raise ValueError("EP>1 requires dense DP to be a multiple of EP and expert DP = dense DP / EP")
     # Top-level profile field: profile["actor"] is part of the checkpoint provenance.
     one_in_flight = profile.get("actor_one_microbatch_in_flight", False)
     if type(one_in_flight) is not bool:
@@ -294,6 +296,8 @@ def build_actor(args, *, training=False):
         dp_size=worker.engine.get_data_parallel_size(),
         ep_rank=mpu.get_expert_model_parallel_rank(),
         ep_size=mpu.get_expert_model_parallel_world_size(),
+        expert_dp_rank=mpu.get_expert_data_parallel_rank(),
+        expert_dp_size=mpu.get_expert_data_parallel_world_size(),
         pid=os.getpid(),
         hostname=socket.gethostname(),
         topology=target,
