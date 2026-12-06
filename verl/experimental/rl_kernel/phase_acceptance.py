@@ -64,7 +64,8 @@ def verify(args):
     if len(rollout) != tp or {r["tensor_parallel_rank"] for r in rollout} != set(range(tp)):
         raise ValueError("actual rollout TP ranks are incomplete or duplicated")
     by_rank = sorted(rollout, key=lambda r: r["tensor_parallel_rank"])
-    # Node-local engine e uses allocation rows [e*tp, (e+1)*tp).
+    # Engine e uses allocation rows [e*tp, (e+1)*tp): the rows are node-major and the executor fills each
+    # node's rows with its node-local engines (one TP8 engine, or TP4 engines on GPUs 0-3 and 4-7).
     engine = args.engine_index
     if [actual(r) for r in by_rank] != expected_place[engine * tp : (engine + 1) * tp]:
         raise ValueError("actual rollout placement differs")
