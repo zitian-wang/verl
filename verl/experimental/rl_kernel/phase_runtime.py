@@ -646,6 +646,18 @@ async def follow_rollout(server, output):
     os._exit(0 if json.loads(done.read_text())["status"] == "PASS" else 1)
 
 
+# vLLM's share of each GPU's memory (weights, activations and KV cache) unless the profile's rollout sets
+# gpu_memory_utilization; a TP4 engine of the 43-layer model needs more than this for its KV cache.
+ROLLOUT_GPU_MEMORY_UTILIZATION = 0.30
+
+
+def rollout_memory_utilization(target):
+    value = target.get("gpu_memory_utilization", ROLLOUT_GPU_MEMORY_UTILIZATION)
+    if type(value) is not float or not 0 < value <= 1:
+        raise ValueError(f"rollout gpu_memory_utilization must be a float in (0, 1], got {value!r}")
+    return value
+
+
 async def rollout_phase(args):
     import ray
 
@@ -698,6 +710,7 @@ async def rollout_phase(args):
     if not 0 <= node_rank < nnodes:
         raise ValueError(f"rollout node rank {node_rank} outside the engine's {nnodes} nodes")
     topology = dict(target, engine_index=engine)
+    memory_utilization = rollout_memory_utilization(target)
     if not args.policy:
         raise ValueError("rollout must receive and read back the actual actor policy")
     os.environ["RLK_PHASE_BOOTSTRAP_POLICY"] = str(args.policy)
@@ -730,7 +743,7 @@ async def rollout_phase(args):
         max_model_len=8193,
         max_num_seqs=128,
         max_num_batched_tokens=16384,
-        gpu_memory_utilization=0.30,
+        gpu_memory_utilization=memory_utilization,
         load_format="safetensors",
         engine_kwargs=dict(vllm=dict(compilation_config=dict(cudagraph_mode="NONE"))),
     )
