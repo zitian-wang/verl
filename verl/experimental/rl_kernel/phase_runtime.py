@@ -201,6 +201,31 @@ def checkpoint_model_lock(args):
     return args.model_lock if omit else None
 
 
+def communicator_ranks(model):
+    """Ordered global ranks of this rank's actor communicators.
+
+    TP, PP, dense DP, EP and expert DP from Megatron parallel_state, and the EP group of every MoE
+    layer's token dispatcher (Megatron token_dispatcher.py ``self.ep_group``, which runs the expert
+    all-to-all); MoE layers are decoder.layers[1::2], as trainer_engine.bind_actor_operators binds them.
+    """
+    import torch.distributed as dist
+    from megatron.core import parallel_state as mpu
+
+    def ranks(group):
+        return list(dist.get_process_group_ranks(group))
+
+    moe_layers = model.decoder.layers[1::2]
+    dispatchers = {tuple(ranks(layer.inner_layer.mlp.token_dispatcher.ep_group)) for layer in moe_layers}
+    return dict(
+        tp=ranks(mpu.get_tensor_model_parallel_group()),
+        pp=ranks(mpu.get_pipeline_model_parallel_group()),
+        dp=ranks(mpu.get_data_parallel_group()),
+        ep=ranks(mpu.get_expert_model_parallel_group()),
+        expert_dp=ranks(mpu.get_expert_data_parallel_group()),
+        moe_dispatcher_ep=[list(g) for g in sorted(dispatchers)],
+    )
+
+
 def build_actor(args, *, training=False):
     import torch.distributed as dist
     from rl_engine.integrations.common.device_identity import hip_device_identity
@@ -302,6 +327,7 @@ def build_actor(args, *, training=False):
         hostname=socket.gethostname(),
         topology=target,
         original_layers=list(worker.engine._rlk_models[0]._rlk_checkpoint_stage.layer_ids),
+        communicators=communicator_ranks(worker.engine._rlk_models[0]),
         **hip_device_identity(),
     )
     write(args.output / f"actor-rank-{dist.get_rank()}.json", identity)

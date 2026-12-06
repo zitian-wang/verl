@@ -24,6 +24,41 @@ def tensor_sha(value):
     return hashlib.sha256(value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
+def stage_map_places(stage_map, alloc, pp, dp):
+    """(host, PCI) of global rank s * dp + d from the profile's actor_stage_rank_map[s][d] = [node, GPU].
+
+    The node is an index into the allocation's hosts in row order (the executor's --nodes order), the GPU
+    the physical GPU ordinal on that node (recipes topology-matrix m4-5.json actor.stage_rank_map).
+    """
+    pairs = [tuple(pair) for stage in stage_map for pair in stage]
+    if len(stage_map) != pp or any(len(stage) != dp for stage in stage_map) or len(set(pairs)) != len(pairs):
+        raise ValueError("actor_stage_rank_map must give PP stages of dense DP distinct [node, GPU] pairs")
+    hosts = list(dict.fromkeys(row["node"] for row in alloc))
+    rows = {(hosts.index(row["node"]), row["physical_gpu"]): row for row in alloc}
+    if not set(pairs) <= set(rows):
+        raise ValueError("actor_stage_rank_map names GPUs outside the allocation")
+    return [(rows[p]["node"], rows[p]["pci_bus_id"].lower()) for p in pairs]
+
+
+def expected_communicators(rank, pp, dp, ep):
+    """Ordered global ranks of rank's groups under Megatron's default order tp-cp-ep-dp-pp (TP1, CP1).
+
+    Stage s holds ranks [s*dp, (s+1)*dp); within it EP is the inner axis of dense DP, so dense DP rank d
+    is in EP group d // ep and expert DP group d % ep. Every MoE token dispatcher uses the EP group.
+    """
+    stage, d = divmod(rank, dp)
+    base = stage * dp
+    ep_group = [base + d // ep * ep + i for i in range(ep)]
+    return dict(
+        tp=[rank],
+        pp=[d + k * dp for k in range(pp)],
+        dp=list(range(base, base + dp)),
+        ep=ep_group,
+        expert_dp=[base + d % ep + ep * j for j in range(dp // ep)],
+        moe_dispatcher_ep=[ep_group],
+    )
+
+
 def verify(args):
     profile = read(args.profile)
     target = profile["actor"]
@@ -41,6 +76,8 @@ def verify(args):
 
     multi_node = any("node" in row for row in alloc)
     expected_place = [place(row) if multi_node else (None, row["pci_bus_id"].lower()) for row in alloc]
+    stage_map = profile.get("actor_stage_rank_map")
+    expected_actor_place = expected_place[:n] if stage_map is None else stage_map_places(stage_map, alloc, pp, dp)
     actors = [read(args.actor / f"actor-rank-{rank}.json") for rank in range(n)]
     # Megatron default order: PP outermost, so ranks [s*dp, (s+1)*dp) form stage s.
     stage_layers = profile["actor_pp_layers"]
@@ -64,11 +101,26 @@ def verify(args):
         for key, value in expected_ids.items():
             if key in r and r[key] != value:
                 raise ValueError(f"actual actor rank {rank} {key} differs")
+        # Receipts written before communicators were recorded lack them; an explicit stage map requires them.
+        if "communicators" in r or stage_map is not None:
+            if r.get("communicators") != expected_communicators(rank, pp, dp, ep):
+                raise ValueError(f"actual actor rank {rank} communicator membership differs")
     def actual(r):
         return (r.get("hostname") if multi_node else None, r["pci_bus_id"].lower())
 
-    if [actual(r) for r in actors] != expected_place[:n]:
+    if [actual(r) for r in actors] != expected_actor_place:
         raise ValueError("actual actor GPU placement differs")
+    placement = [
+        dict(
+            rank=rank,
+            hostname=r.get("hostname"),
+            pci_bus_id=r["pci_bus_id"].lower(),
+            stage=rank // dp,
+            dense_dp_rank=rank % dp,
+            communicators=r.get("communicators"),
+        )
+        for rank, r in enumerate(actors)
+    ]
     rollout = read(args.rollout / "rollout-ranks.json")
     tp = profile["rollout"]["tp"]
     if len(rollout) != tp or {r["tensor_parallel_rank"] for r in rollout} != set(range(tp)):
@@ -157,7 +209,7 @@ def verify(args):
         args.suite, args.actor / "scores.json", args.rollout / "scores.json", args.snapshot_sha256
     )
     if scores["status"] != "PASS":
-        return dict(scores, status="FAIL", rank_and_weight_readback="PASS")
+        return dict(scores, status="FAIL", rank_and_weight_readback="PASS", actual_actor_placement=placement)
     # Negative control derives from actual model scores and never replaces them.
     manifest = read(args.actor / "scores.json")
     raw = (args.actor / manifest["rows"][0]["file"]).read_bytes()
@@ -172,6 +224,7 @@ def verify(args):
         scope="fixed-weight scoring only; not GRPO or target-load acceptance",
         rank_and_weight_readback="PASS",
         actual_actor_ranks=n,
+        actual_actor_placement=placement,
         actual_rollout_ranks=tp,
         rollout_engine_index=args.engine_index,
         negative_control=negative,
