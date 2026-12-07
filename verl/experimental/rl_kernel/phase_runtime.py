@@ -304,7 +304,12 @@ def build_actor(args, *, training=False):
                 moe_shared_expert_overlap=False,
             ),
         ),
-        optimizer_config=McoreOptimizerConfig(lr=1e-4, total_training_steps=3, weight_decay=0.0, clip_grad=1.0),
+        # verl's default schedule decays the LR linearly to 0 over total_training_steps (lr_decay_style "linear",
+        # min_lr 0), so an update past that count changes nothing: 3 for the correctness runs, the step count of
+        # a performance run.
+        optimizer_config=McoreOptimizerConfig(
+            lr=1e-4, total_training_steps=args.total_training_steps, weight_decay=0.0, clip_grad=1.0
+        ),
         checkpoint_config=CheckpointConfig(save_contents=["optimizer", "extra"], load_contents=["optimizer", "extra"]),
         profiler_config=ProfilerConfig(tool=None, save_path=str(args.output), tool_config={}),
     )
@@ -958,6 +963,12 @@ def main():
     ap.add_argument("--policy", type=Path)
     ap.add_argument("--resume", type=Path)
     ap.add_argument("--next-checkpoint", type=Path)
+    ap.add_argument(
+        "--total-training-steps",
+        type=int,
+        default=3,
+        help="optimizer updates the LR schedule spans (3 for the correctness runs)",
+    )
     ap.add_argument("--batch", type=Path)
     ap.add_argument("--provenance", type=Path)
     ap.add_argument(
