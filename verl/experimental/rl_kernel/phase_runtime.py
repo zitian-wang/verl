@@ -754,7 +754,11 @@ async def rollout_phase(args):
             dict(master_address=master_address, master_port=master_port, dp_rpc_port=dp_rpc_port),
         )
     try:
+        launch_began = time.monotonic()
         await server.launch_server()
+        # Engine start: process spawn, original checkpoint load and the actor policy bootstrap.
+        engine_start_seconds = time.monotonic() - launch_began
+        readback_began = time.monotonic()
         server.global_steps = args.version
         placement = await server.collective_rpc("rlk_placement")
         write(args.output / "rollout-ranks.json", placement)
@@ -770,6 +774,8 @@ async def rollout_phase(args):
             "rlk_phase_readback_dump", args=(str(args.policy), str(args.output / "readback"))
         )
         write(args.output / "policy-raw-readback.json", raw_readbacks)
+        # Placement record, bootstrap acknowledgement and raw readback dump of the loaded policy.
+        policy_readback_seconds = time.monotonic() - readback_began
         if args.action == "rollout-generate":
             if request is None:
                 raise ValueError("native generation needs a locked prompt/reward request")
@@ -877,6 +883,8 @@ async def rollout_phase(args):
                     samples=generated,
                     request=request,
                     generation_seconds=elapsed,
+                    engine_start_seconds=engine_start_seconds,
+                    policy_readback_seconds=policy_readback_seconds,
                     response_tokens=sum(len(c["response_ids"]) for c in generated),
                 ),
             )
