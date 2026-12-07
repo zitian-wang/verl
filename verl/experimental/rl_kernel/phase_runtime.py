@@ -604,6 +604,48 @@ def actor_audit(args):
     dist.destroy_process_group()
 
 
+# A rollout engine split across nodes (recipes M4-4) runs one container per node: the leader (node rank 0)
+# serves and drives the engine, the others run vLLM headless. They meet through the shared engine output
+# directory: the leader publishes its torch.distributed / data-parallel RPC address before starting the
+# engine, and records its outcome before shutting the engine down. A follower exits with that outcome;
+# if the leader dies without one, the executor stops the follower's container.
+LEADER_ADDRESS = "rollout-leader-address.json"
+LEADER_DONE = "rollout-leader-done.json"
+
+
+def engine_nodes(profile, engine):
+    """(nnodes, GPUs per node) of rollout engine `engine`; (1, tp) without rollout_engine_rank_map.
+
+    rollout_engine_rank_map[e][r] = [node, GPU] of TP rank r of engine e (recipes topology-matrix m4-4.json
+    rollout.engine_rank_map). vLLM's multiprocessing executor gives node rank k the TP ranks
+    [k * local, (k + 1) * local), so the map must list each node's GPUs as one contiguous, equal block.
+    """
+    tp = profile["rollout"]["tp"]
+    rank_map = profile.get("rollout_engine_rank_map")
+    if rank_map is None:
+        return 1, tp
+    pairs = rank_map[engine]
+    nodes = list(dict.fromkeys(node for node, _ in pairs))
+    local = len(pairs) // len(nodes)
+    blocks = [n for n in nodes for _ in range(local)]
+    if len(pairs) != tp or local * len(nodes) != tp or [n for n, _ in pairs] != blocks:
+        raise ValueError("rollout_engine_rank_map must give each node one contiguous, equal block of TP ranks")
+    return len(nodes), local
+
+
+async def follow_rollout(server, output):
+    """Node rank > 0 of a split engine: run vLLM headless until the leader records its outcome."""
+    address = output / LEADER_ADDRESS
+    while not address.exists():
+        await asyncio.sleep(1)
+    leader = json.loads(address.read_text())
+    await server.launch_server(leader["master_address"], leader["master_port"], leader["dp_rpc_port"])
+    done = output / LEADER_DONE
+    while not done.exists():
+        await asyncio.sleep(1)
+    os._exit(0 if json.loads(done.read_text())["status"] == "PASS" else 1)
+
+
 async def rollout_phase(args):
     import ray
 
@@ -621,9 +663,28 @@ async def rollout_phase(args):
             engine_kwargs["distributed_executor_backend"] = "mp"
             engine_kwargs["pipeline_parallel_size"] = 1
 
+        async def run_headless(self, server_args):
+            """verl's headless thread, without its os._exit(1) when the engine ends.
+
+            The leader's engine shutdown ends this thread on a follower too, so its end says nothing about
+            the outcome; follow_rollout exits with the leader's recorded status instead.
+            """
+            from vllm.entrypoints.cli.serve import run_headless
+
+            from verl.workers.rollout.vllm_rollout.vllm_async_server import SuppressSignalInThread
+
+            server_args.api_server_count = 0
+
+            def headless():
+                with SuppressSignalInThread():
+                    run_headless(server_args)
+
+            self.task = asyncio.create_task(asyncio.to_thread(headless))
+
     cases, suite_hash = suite(args.suite)
     request = json.loads(args.batch.read_text()) if args.action == "rollout-generate" and args.batch else None
-    target = json.loads(args.profile.read_text())["rollout"]
+    profile = json.loads(args.profile.read_text())
+    target = profile["rollout"]
     if target["pp"] != 1 or target["ep"] != 1 or target["instances"] < 1:
         raise ValueError("revised rollout requires native PP1/EP1 instances")
     # Each instance is its own engine process on its own GPUs. Generation splits the
@@ -632,6 +693,10 @@ async def rollout_phase(args):
     engines, engine = target["instances"], args.engine_index
     if not 0 <= engine < engines:
         raise ValueError(f"engine index {engine} outside {engines} rollout instances")
+    nnodes, gpus_per_node = engine_nodes(profile, engine)
+    node_rank = args.rollout_node_rank
+    if not 0 <= node_rank < nnodes:
+        raise ValueError(f"rollout node rank {node_rank} outside the engine's {nnodes} nodes")
     topology = dict(target, engine_index=engine)
     if not args.policy:
         raise ValueError("rollout must receive and read back the actual actor policy")
@@ -675,11 +740,19 @@ async def rollout_phase(args):
         rollout_mode=RolloutMode.STANDALONE,
         workers=[],
         replica_rank=0,
-        node_rank=0,
-        gpus_per_node=target["gpus"],
-        nnodes=1,
+        node_rank=node_rank,
+        gpus_per_node=gpus_per_node,
+        nnodes=nnodes,
         cuda_visible_devices=os.environ["HIP_VISIBLE_DEVICES"],
     )
+    if node_rank > 0:
+        await follow_rollout(server, args.output)
+    if nnodes > 1:
+        master_address, master_port, dp_rpc_port = server.get_master_address()
+        write(
+            args.output / LEADER_ADDRESS,
+            dict(master_address=master_address, master_port=master_port, dp_rpc_port=dp_rpc_port),
+        )
     try:
         await server.launch_server()
         server.global_steps = args.version
@@ -829,6 +902,12 @@ async def rollout_phase(args):
             )
             write(args.output / "rollout-batches.json", batches)
         await server.abort_all_requests(reset_prefix_cache=True, reject_request=True)
+        if nnodes > 1:
+            write(args.output / LEADER_DONE, dict(status="PASS"))
+    except BaseException as error:
+        if nnodes > 1:
+            write(args.output / LEADER_DONE, dict(status="FAIL", error=str(error)))
+        raise
     finally:
         if hasattr(server, "engine"):
             result = server.engine.shutdown()
@@ -838,6 +917,11 @@ async def rollout_phase(args):
         if task is not None:
             task.cancel()
         ray.shutdown()
+
+
+def process_name(args):
+    """Result file name of a process without RANK: the rollout leader is the driver, followers by node rank."""
+    return "driver" if args.rollout_node_rank == 0 else f"node-{args.rollout_node_rank}"
 
 
 def main():
@@ -861,6 +945,12 @@ def main():
         help="original checkpoint lock; actor-update/actor-audit with actor_checkpoint_omit_frozen only",
     )
     ap.add_argument("--engine-index", type=int, default=0, help="rollout instance served by this process")
+    ap.add_argument(
+        "--rollout-node-rank",
+        type=int,
+        default=0,
+        help="this container's node rank within a rollout engine split across nodes (rollout_engine_rank_map)",
+    )
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -875,7 +965,7 @@ def main():
         else:
             asyncio.run(rollout_phase(args))
         write(
-            args.output / ("phase-" + os.environ.get("RANK", "driver") + ".json"),
+            args.output / ("phase-" + os.environ.get("RANK", process_name(args)) + ".json"),
             dict(
                 status="SCORES_SAVED",
                 action=args.action,
@@ -886,7 +976,7 @@ def main():
         )
     except BaseException as e:
         write(
-            args.output / ("error-" + os.environ.get("RANK", "driver") + ".json"),
+            args.output / ("error-" + os.environ.get("RANK", process_name(args)) + ".json"),
             dict(status="FAIL", action=args.action, error=str(e), traceback=traceback.format_exc(), pid=os.getpid()),
         )
         raise

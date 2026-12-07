@@ -33,10 +33,27 @@ def stage_map_places(stage_map, alloc, pp, dp):
     pairs = [tuple(pair) for stage in stage_map for pair in stage]
     if len(stage_map) != pp or any(len(stage) != dp for stage in stage_map) or len(set(pairs)) != len(pairs):
         raise ValueError("actor_stage_rank_map must give PP stages of dense DP distinct [node, GPU] pairs")
+    return rank_map_places(pairs, alloc, "actor_stage_rank_map")
+
+
+def engine_map_places(engine_map, engine, tp, alloc):
+    """(host, PCI) of TP rank r of rollout engine `engine` from rollout_engine_rank_map[engine][r] = [node, GPU].
+
+    Same [node, GPU] convention as actor_stage_rank_map (recipes topology-matrix m4-4.json
+    rollout.engine_rank_map).
+    """
+    pairs = [tuple(pair) for pair in engine_map[engine]]
+    if len(pairs) != tp or len(set(pairs)) != tp:
+        raise ValueError("rollout_engine_rank_map must give each engine TP distinct [node, GPU] pairs")
+    return rank_map_places(pairs, alloc, "rollout_engine_rank_map")
+
+
+def rank_map_places(pairs, alloc, name):
+    """(host, PCI) of each [node, GPU] pair: node indexes the allocation's hosts in row order."""
     hosts = list(dict.fromkeys(row["node"] for row in alloc))
     rows = {(hosts.index(row["node"]), row["physical_gpu"]): row for row in alloc}
     if not set(pairs) <= set(rows):
-        raise ValueError("actor_stage_rank_map names GPUs outside the allocation")
+        raise ValueError(name + " names GPUs outside the allocation")
     return [(rows[p]["node"], rows[p]["pci_bus_id"].lower()) for p in pairs]
 
 
@@ -126,9 +143,14 @@ def verify(args):
     if len(rollout) != tp or {r["tensor_parallel_rank"] for r in rollout} != set(range(tp)):
         raise ValueError("actual rollout TP ranks are incomplete or duplicated")
     by_rank = sorted(rollout, key=lambda r: r["tensor_parallel_rank"])
-    # Node-local engine e uses allocation rows [e*tp, (e+1)*tp).
+    # Node-local engine e uses allocation rows [e*tp, (e+1)*tp); a rollout_engine_rank_map places it explicitly.
     engine = args.engine_index
-    if [actual(r) for r in by_rank] != expected_place[engine * tp : (engine + 1) * tp]:
+    engine_map = profile.get("rollout_engine_rank_map")
+    if engine_map is None:
+        expected_rollout_place = expected_place[engine * tp : (engine + 1) * tp]
+    else:
+        expected_rollout_place = engine_map_places(engine_map, engine, tp, alloc)
+    if [actual(r) for r in by_rank] != expected_rollout_place:
         raise ValueError("actual rollout placement differs")
     payload = torch.load(args.policy, map_location="cpu", weights_only=True)
     model = read(args.model_lock)
@@ -226,6 +248,14 @@ def verify(args):
         actual_actor_ranks=n,
         actual_actor_placement=placement,
         actual_rollout_ranks=tp,
+        actual_rollout_placement=[
+            dict(
+                tensor_parallel_rank=r["tensor_parallel_rank"],
+                hostname=r.get("hostname"),
+                pci_bus_id=r["pci_bus_id"].lower(),
+            )
+            for r in by_rank
+        ],
         rollout_engine_index=args.engine_index,
         negative_control=negative,
         policy_state_digest=state_digest(payload["weights"]),
