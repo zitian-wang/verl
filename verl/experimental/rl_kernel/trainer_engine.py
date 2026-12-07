@@ -117,6 +117,11 @@ class RLKVerlMegatronEngine(RLKNativeMegatronEngine):
 
         self._rlk_boundary = PipelineBoundaryEvidence(self._rlk_models[0], dp_rank=self.get_data_parallel_rank())
         self._rlk_previous_optimizer = None
+        import os
+
+        probe = os.environ.get("RLK_GRAD_SYNC_PROBE")
+        if probe is not None and self.engine_config.rlk_evidence_dir and not self.engine_config.forward_only:
+            self._install_grad_sync_probe([name for name in probe.split(",") if name])
         if self.engine_config.rlk_evidence_dir:
             import os
 
@@ -151,6 +156,81 @@ class RLKVerlMegatronEngine(RLKNativeMegatronEngine):
                     indent=2,
                 )
             )
+
+    def _install_grad_sync_probe(self, raw_names):
+        """Diagnostic (RLK_GRAD_SYNC_PROBE): every trainable parameter's main_grad around Megatron's
+        finalize_model_grads, which runs the DP all-reduce of the gradient buckets (and the embedding and
+        layernorm syncs) once per step.
+
+        Writes grad-sync-rank-<rank>.json (sha256 per parameter before and after each call) to the evidence
+        directory, and the raw FP32 gradient of each parameter named in raw_names before and after. Comparing
+        two layouts rank by rank tells whether gradients differ already before the DP all-reduce or only
+        after it.
+        """
+        import torch.distributed as dist
+        from examples.operators.dsv4_4l.distributed_evidence import tensor_record
+        from megatron.core.utils import get_model_config
+
+        root = Path(self.engine_config.rlk_evidence_dir)
+        rank = dist.get_rank()
+        parameters = {
+            name: parameter
+            for model in self._rlk_models
+            for name, parameter in model.named_parameters()
+            if parameter.requires_grad
+        }
+        # Names belong to one PP stage; ranks of the other stage hold none of them.
+        raw = [name for name in raw_names if name in parameters]
+        calls = []
+
+        def snapshot(stage, call):
+            records = {}
+            for name, parameter in parameters.items():
+                gradient = getattr(parameter, "main_grad", None)
+                if gradient is None:
+                    gradient = parameter.grad
+                if gradient is None:
+                    continue
+                records[name] = tensor_record(gradient)
+                if name in raw:
+                    torch.save(
+                        gradient.detach().cpu().clone(),
+                        root / f"grad-sync-rank-{rank}-call-{call}-{stage}-{name}.pt",
+                    )
+            return records
+
+        wrapped = set()
+        for chunk in self.module:
+            config = get_model_config(chunk)
+            if id(config) in wrapped:
+                continue
+            original = config.finalize_model_grads_func
+            if original is None:
+                raise RuntimeError("grad sync probe needs a finalize_model_grads_func")
+
+            def probed(*args, _original=original, **kwargs):
+                call = len(calls)
+                before = snapshot("before", call)
+                result = _original(*args, **kwargs)
+                after = snapshot("after", call)
+                calls.append(dict(call=call, before=before, after=after))
+                (root / f"grad-sync-rank-{rank}.json").write_text(
+                    json.dumps(
+                        dict(
+                            rank=rank,
+                            dp_rank=self.get_data_parallel_rank(),
+                            raw_parameters=raw,
+                            raw_parameters_elsewhere=[n for n in raw_names if n not in parameters],
+                            calls=calls,
+                        ),
+                        indent=1,
+                    )
+                )
+                return result
+
+            config.finalize_model_grads_func = probed
+            wrapped.add(id(config))
+        print("RLK_GRAD_SYNC_PROBE_INSTALLED", dict(rank=rank, raw=raw), flush=True)
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         from verl.utils import tensordict_utils as tu
