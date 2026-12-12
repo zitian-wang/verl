@@ -702,7 +702,7 @@ async def rollout_phase(args):
                     server.generate(
                         prompt_ids=p["prompt_ids"],
                         request_id=f"phase-{args.version}-{j}-{uuid4().hex}",
-                        sampling_params=dict(temperature=1.0, top_p=1.0, top_k=-1, max_tokens=cap, logprobs=True),
+                        sampling_params=dict(temperature=1.0, top_p=1.0, top_k=-1, max_tokens=cap, logprobs=True, seed=j),
                     )
                     for j, (p, _) in ((j, expanded[j]) for j in local)
                 ]
